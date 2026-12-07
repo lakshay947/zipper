@@ -1,4 +1,4 @@
--- Optional ZIPPER Cloud Sync Schema with Row-Level Security (RLS)
+-- Optional ZIPPER Cloud Sync Schema with Row-Level Security (RLS) & Private Storage
 -- Apply inside Supabase SQL Editor when enabling VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY.
 
 create table if not exists public.collections (
@@ -36,6 +36,7 @@ create table if not exists public.items (
   reading_time_minutes integer,
   collection_id uuid,
   shared_text text,
+  shared_files jsonb not null default '[]'::jsonb,
   saved_at timestamptz not null,
   updated_at timestamptz not null,
   is_favourite boolean not null default false,
@@ -56,21 +57,95 @@ create table if not exists public.sync_tombstones (
   primary key (user_id, table_name, id)
 );
 
+create index if not exists idx_collections_user_updated on public.collections (user_id, updated_at desc);
+create index if not exists idx_items_user_updated on public.items (user_id, updated_at desc);
+
 alter table public.collections enable row level security;
 alter table public.items enable row level security;
 alter table public.sync_tombstones enable row level security;
 
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on table public.collections to authenticated;
+grant select, insert, update, delete on table public.items to authenticated;
+grant select, insert, update, delete on table public.sync_tombstones to authenticated;
+
+drop policy if exists "Users manage own collections" on public.collections;
 create policy "Users manage own collections"
-  on public.collections for all
-  using (auth.uid() = user_id)
-  with check (auth.uid() = user_id);
+  on public.collections
+  for all
+  to authenticated
+  using ((select auth.uid()) = user_id)
+  with check ((select auth.uid()) = user_id);
 
+drop policy if exists "Users manage own items" on public.items;
 create policy "Users manage own items"
-  on public.items for all
-  using (auth.uid() = user_id)
-  with check (auth.uid() = user_id);
+  on public.items
+  for all
+  to authenticated
+  using ((select auth.uid()) = user_id)
+  with check ((select auth.uid()) = user_id);
 
+drop policy if exists "Users manage own tombstones" on public.sync_tombstones;
 create policy "Users manage own tombstones"
-  on public.sync_tombstones for all
-  using (auth.uid() = user_id)
-  with check (auth.uid() = user_id);
+  on public.sync_tombstones
+  for all
+  to authenticated
+  using ((select auth.uid()) = user_id)
+  with check ((select auth.uid()) = user_id);
+
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'zipper-files',
+  'zipper-files',
+  false,
+  26214400,
+  array['image/*', 'video/*', 'text/plain', 'application/pdf']
+)
+on conflict (id) do update
+set public = excluded.public,
+    file_size_limit = excluded.file_size_limit,
+    allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Zipper files select own" on storage.objects;
+create policy "Zipper files select own"
+  on storage.objects
+  for select
+  to authenticated
+  using (
+    bucket_id = 'zipper-files'
+    and (storage.foldername(name))[1] = (select auth.uid()::text)
+  );
+
+drop policy if exists "Zipper files insert own" on storage.objects;
+create policy "Zipper files insert own"
+  on storage.objects
+  for insert
+  to authenticated
+  with check (
+    bucket_id = 'zipper-files'
+    and (storage.foldername(name))[1] = (select auth.uid()::text)
+  );
+
+drop policy if exists "Zipper files update own" on storage.objects;
+create policy "Zipper files update own"
+  on storage.objects
+  for update
+  to authenticated
+  using (
+    bucket_id = 'zipper-files'
+    and (storage.foldername(name))[1] = (select auth.uid()::text)
+  )
+  with check (
+    bucket_id = 'zipper-files'
+    and (storage.foldername(name))[1] = (select auth.uid()::text)
+  );
+
+drop policy if exists "Zipper files delete own" on storage.objects;
+create policy "Zipper files delete own"
+  on storage.objects
+  for delete
+  to authenticated
+  using (
+    bucket_id = 'zipper-files'
+    and (storage.foldername(name))[1] = (select auth.uid()::text)
+  );

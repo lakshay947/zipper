@@ -1,7 +1,7 @@
 import { ENV } from '../config/env';
-import type { PlatformId, IconName } from '../config/platforms';
+import type { IconName, PlatformId } from '../config/platforms';
 import { db, type ZipperDatabase } from '../db/database';
-import type { Collection, SavedItem, SyncTombstone } from '../db/schema';
+import type { Collection, SavedItem, SharedFileRef, SyncTombstone } from '../db/schema';
 import type { ContentType } from '../lib/url';
 
 export interface CloudSession {
@@ -14,6 +14,14 @@ export interface CloudSession {
 
 const SESSION_KEY = 'zipper-cloud-session';
 const LAST_SYNC_KEY = 'zipper-last-sync';
+const UPLOADED_BLOBS_PREFIX = 'zipper-uploaded-blobs:';
+const DELETED_BLOBS_PREFIX = 'zipper-deleted-blobs:';
+const STORAGE_BUCKET = 'zipper-files';
+const TOKEN_REFRESH_BUFFER_MS = 60_000;
+
+let inFlightSync: Promise<{ pulled: number; pushed: number }> | null = null;
+let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let lastAutoPullTimestamp = 0;
 
 export function getStoredCloudSession(): CloudSession | null {
   try {
@@ -42,15 +50,79 @@ export function getLastSyncTimestamp(): string | null {
   }
 }
 
-function headers(token?: string): Record<string, string> {
+function readIdSet(key: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((v): v is string => typeof v === 'string'));
+  } catch {
+    return new Set();
+  }
+}
+
+function writeIdSet(key: string, values: Set<string>): void {
+  try {
+    if (values.size === 0) {
+      localStorage.removeItem(key);
+      return;
+    }
+    const trimmed = Array.from(values).slice(-2000);
+    localStorage.setItem(key, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage restriction.
+  }
+}
+
+export function enqueueDeletedBlobIds(blobIds: readonly string[]): void {
+  if (blobIds.length === 0) return;
+  const session = getStoredCloudSession();
+  if (!session) return;
+  const key = `${DELETED_BLOBS_PREFIX}${session.userId}`;
+  const pending = readIdSet(key);
+  for (const id of blobIds) {
+    if (id) pending.add(id);
+  }
+  writeIdSet(key, pending);
+}
+
+function headers(token?: string, contentType = 'application/json'): Record<string, string> {
   const out: Record<string, string> = {
-    apikey: ENV.supabaseAnonKey,
-    'Content-Type': 'application/json'
+    apikey: ENV.supabaseAnonKey
   };
+  if (contentType) {
+    out['Content-Type'] = contentType;
+  }
   if (token) {
     out.Authorization = `Bearer ${token}`;
   }
   return out;
+}
+
+interface AuthResponsePayload {
+  access_token?: string;
+  refresh_token?: string;
+  expires_in?: number;
+  user?: { id?: string; email?: string };
+  error_description?: string;
+  msg?: string;
+}
+
+function buildSessionFromPayload(
+  data: AuthResponsePayload,
+  fallbackEmail: string
+): CloudSession | null {
+  if (!data.access_token || !data.user?.id) {
+    return null;
+  }
+  return {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token ?? '',
+    userId: data.user.id,
+    email: data.user.email ?? fallbackEmail,
+    expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000
+  };
 }
 
 export async function signInWithPassword(
@@ -62,24 +134,11 @@ export async function signInWithPassword(
     headers: headers(),
     body: JSON.stringify({ email, password })
   });
-  const data = (await res.json()) as {
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
-    user?: { id?: string; email?: string };
-    error_description?: string;
-    msg?: string;
-  };
-  if (!res.ok || !data.access_token || !data.user?.id) {
+  const data = (await res.json()) as AuthResponsePayload;
+  const session = buildSessionFromPayload(data, email);
+  if (!res.ok || !session) {
     throw new Error(data.error_description || data.msg || 'Sign in failed.');
   }
-  const session: CloudSession = {
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token ?? '',
-    userId: data.user.id,
-    email: data.user.email ?? email,
-    expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000
-  };
   storeSession(session);
   return session;
 }
@@ -93,29 +152,47 @@ export async function signUpWithPassword(
     headers: headers(),
     body: JSON.stringify({ email, password })
   });
-  const data = (await res.json()) as {
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
-    user?: { id?: string; email?: string };
-    error_description?: string;
-    msg?: string;
-  };
+  const data = (await res.json()) as AuthResponsePayload;
   if (!res.ok) {
     throw new Error(data.error_description || data.msg || 'Sign up failed.');
   }
-  if (!data.access_token || !data.user?.id) {
+  const session = buildSessionFromPayload(data, email);
+  if (!session) {
     return { session: null, confirmationRequired: true };
   }
-  const session: CloudSession = {
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token ?? '',
-    userId: data.user.id,
-    email: data.user.email ?? email,
-    expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000
-  };
   storeSession(session);
   return { session, confirmationRequired: false };
+}
+
+export async function refreshCloudSession(session: CloudSession): Promise<CloudSession> {
+  if (!session.refreshToken) {
+    storeSession(null);
+    throw new Error('Cloud session expired. Please sign in again.');
+  }
+  const res = await fetch(`${ENV.supabaseUrl}/auth/v1/token?grant_type=refresh_token`, {
+    method: 'POST',
+    headers: headers(),
+    body: JSON.stringify({ refresh_token: session.refreshToken })
+  });
+  const data = (await res.json()) as AuthResponsePayload;
+  const refreshed = buildSessionFromPayload(data, session.email);
+  if (!res.ok || !refreshed) {
+    if (res.status === 400 || res.status === 401 || res.status === 403) {
+      storeSession(null);
+    }
+    throw new Error(
+      data.error_description || data.msg || 'Cloud session expired. Please sign in again.'
+    );
+  }
+  storeSession(refreshed);
+  return refreshed;
+}
+
+export async function ensureValidSession(session: CloudSession): Promise<CloudSession> {
+  if (Date.now() < session.expiresAt - TOKEN_REFRESH_BUFFER_MS) {
+    return session;
+  }
+  return refreshCloudSession(session);
 }
 
 export async function signOutCloud(session: CloudSession | null): Promise<void> {
@@ -206,6 +283,7 @@ interface RemoteItemRow {
   reading_time_minutes: number | null;
   collection_id: string | null;
   shared_text: string | null;
+  shared_files: SharedFileRef[] | null;
   saved_at: string;
   updated_at: string;
   is_favourite: boolean;
@@ -236,7 +314,7 @@ function toLocalItem(row: RemoteItemRow): SavedItem {
     readingTimeMinutes: row.reading_time_minutes,
     collectionId: row.collection_id,
     sharedText: row.shared_text,
-    sharedFiles: [],
+    sharedFiles: Array.isArray(row.shared_files) ? row.shared_files : [],
     savedAt: row.saved_at,
     updatedAt: row.updated_at,
     isFavourite: row.is_favourite,
@@ -270,6 +348,7 @@ function toRemoteItem(item: SavedItem, userId: string): RemoteItemRow {
     reading_time_minutes: item.readingTimeMinutes,
     collection_id: item.collectionId,
     shared_text: item.sharedText,
+    shared_files: item.sharedFiles,
     saved_at: item.savedAt,
     updated_at: item.updatedAt,
     is_favourite: item.isFavourite,
@@ -295,16 +374,143 @@ interface RemoteCollectionRow {
   deleted_at: string | null;
 }
 
-export async function syncWithCloud(
+function objectPath(userId: string, blobId: string): string {
+  return `${encodeURIComponent(userId)}/${encodeURIComponent(blobId)}`;
+}
+
+async function uploadMissingBlobs(
   session: CloudSession,
-  database: ZipperDatabase = db
-): Promise<{ pulled: number; pushed: number }> {
+  items: readonly SavedItem[],
+  database: ZipperDatabase
+): Promise<void> {
+  const uploadedKey = `${UPLOADED_BLOBS_PREFIX}${session.userId}`;
+  const uploaded = readIdSet(uploadedKey);
+  let changed = false;
+
+  for (const item of items) {
+    if (item.deletedAt !== null || item.sharedFiles.length === 0) continue;
+    for (const ref of item.sharedFiles) {
+      if (uploaded.has(ref.blobId)) continue;
+      const stored = await database.fileBlobs.get(ref.blobId);
+      if (!stored) continue;
+
+      const res = await fetch(
+        `${ENV.supabaseUrl}/storage/v1/object/${STORAGE_BUCKET}/${objectPath(session.userId, ref.blobId)}`,
+        {
+          method: 'POST',
+          headers: {
+            ...headers(session.accessToken, ref.mimeType || stored.mimeType || 'application/octet-stream'),
+            'x-upsert': 'true'
+          },
+          body: stored.blob
+        }
+      );
+      if (!res.ok) {
+        const msg = await res.text().catch(() => '');
+        throw new Error(`Failed to upload file "${ref.name}": ${msg || String(res.status)}`);
+      }
+      uploaded.add(ref.blobId);
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    writeIdSet(uploadedKey, uploaded);
+  }
+}
+
+async function downloadMissingBlobs(
+  session: CloudSession,
+  database: ZipperDatabase
+): Promise<number> {
+  const items = await database.items
+    .filter((item) => item.deletedAt === null && item.sharedFiles.length > 0)
+    .toArray();
+  const uploadedKey = `${UPLOADED_BLOBS_PREFIX}${session.userId}`;
+  const uploaded = readIdSet(uploadedKey);
+  let downloaded = 0;
+
+  for (const item of items) {
+    for (const ref of item.sharedFiles) {
+      const existing = await database.fileBlobs.get(ref.blobId);
+      if (existing) continue;
+
+      const res = await fetch(
+        `${ENV.supabaseUrl}/storage/v1/object/authenticated/${STORAGE_BUCKET}/${objectPath(session.userId, ref.blobId)}`,
+        {
+          headers: headers(session.accessToken, '')
+        }
+      );
+      if (res.status === 404 || res.status === 400) continue;
+      if (!res.ok) continue;
+
+      const blob = await res.blob();
+      await database.fileBlobs.put({
+        id: ref.blobId,
+        blob,
+        name: ref.name,
+        mimeType: ref.mimeType || blob.type || 'application/octet-stream',
+        size: blob.size || ref.size,
+        createdAt: item.savedAt
+      });
+      uploaded.add(ref.blobId);
+      downloaded += 1;
+    }
+  }
+
+  if (downloaded > 0) {
+    writeIdSet(uploadedKey, uploaded);
+  }
+  return downloaded;
+}
+
+async function flushDeletedBlobs(session: CloudSession): Promise<void> {
+  const key = `${DELETED_BLOBS_PREFIX}${session.userId}`;
+  const pending = readIdSet(key);
+  if (pending.size === 0) return;
+
+  const remaining = new Set(pending);
+  const uploadedKey = `${UPLOADED_BLOBS_PREFIX}${session.userId}`;
+  const uploaded = readIdSet(uploadedKey);
+
+  for (const blobId of pending) {
+    const res = await fetch(
+      `${ENV.supabaseUrl}/storage/v1/object/${STORAGE_BUCKET}/${objectPath(session.userId, blobId)}`,
+      {
+        method: 'DELETE',
+        headers: headers(session.accessToken, '')
+      }
+    ).catch(() => null);
+    if (res && (res.ok || res.status === 404 || res.status === 400)) {
+      remaining.delete(blobId);
+      uploaded.delete(blobId);
+    }
+  }
+
+  writeIdSet(key, remaining);
+  writeIdSet(uploadedKey, uploaded);
+}
+
+async function fetchRemoteState(session: CloudSession) {
   const hdrs = headers(session.accessToken);
-  const [itemsRes, colsRes, tombsRes] = await Promise.all([
+  return Promise.all([
     fetch(`${ENV.supabaseUrl}/rest/v1/items?select=*`, { headers: hdrs }),
     fetch(`${ENV.supabaseUrl}/rest/v1/collections?select=*`, { headers: hdrs }),
     fetch(`${ENV.supabaseUrl}/rest/v1/sync_tombstones?select=*`, { headers: hdrs })
   ]);
+}
+
+async function runSyncWithCloud(
+  session: CloudSession,
+  database: ZipperDatabase = db
+): Promise<{ pulled: number; pushed: number }> {
+  let activeSession = await ensureValidSession(session);
+  let [itemsRes, colsRes, tombsRes] = await fetchRemoteState(activeSession);
+
+  if (itemsRes.status === 401 || colsRes.status === 401 || tombsRes.status === 401) {
+    activeSession = await refreshCloudSession(activeSession);
+    [itemsRes, colsRes, tombsRes] = await fetchRemoteState(activeSession);
+  }
 
   if (!itemsRes.ok || !colsRes.ok || !tombsRes.ok) {
     throw new Error('Failed to fetch remote cloud data.');
@@ -360,21 +566,40 @@ export async function syncWithCloud(
     allTombs.filter((t) => t.table === 'collections')
   );
 
-  await database.transaction('rw', database.items, database.collections, async () => {
-    for (const c of colPlan.toPutLocal) await database.collections.put(c);
-    for (const id of colPlan.toDeleteLocalIds) await database.collections.delete(id);
-    for (const it of itemPlan.toPutLocal) await database.items.put(it);
-    for (const id of itemPlan.toDeleteLocalIds) await database.items.delete(id);
-  });
+  await uploadMissingBlobs(activeSession, localItems, database);
 
+  await database.transaction(
+    'rw',
+    database.items,
+    database.collections,
+    database.fileBlobs,
+    async () => {
+      for (const c of colPlan.toPutLocal) await database.collections.put(c);
+      for (const id of colPlan.toDeleteLocalIds) await database.collections.delete(id);
+      for (const it of itemPlan.toPutLocal) await database.items.put(it);
+      for (const id of itemPlan.toDeleteLocalIds) {
+        const existing = await database.items.get(id);
+        if (existing) {
+          for (const ref of existing.sharedFiles) {
+            await database.fileBlobs.delete(ref.blobId);
+          }
+        }
+        await database.items.delete(id);
+      }
+    }
+  );
+
+  const downloadedBlobs = await downloadMissingBlobs(activeSession, database);
+
+  const hdrs = headers(activeSession.accessToken);
   if (colPlan.toPushRemote.length > 0) {
-    await fetch(`${ENV.supabaseUrl}/rest/v1/collections`, {
+    const pushColsRes = await fetch(`${ENV.supabaseUrl}/rest/v1/collections`, {
       method: 'POST',
       headers: { ...hdrs, Prefer: 'resolution=merge-duplicates' },
       body: JSON.stringify(
         colPlan.toPushRemote.map((c) => ({
           id: c.id,
-          user_id: session.userId,
+          user_id: activeSession.userId,
           name: c.name,
           icon: c.icon,
           colour: c.colour,
@@ -387,31 +612,42 @@ export async function syncWithCloud(
         }))
       )
     });
+    if (!pushColsRes.ok) {
+      throw new Error('Failed to sync collections to cloud.');
+    }
   }
 
   if (itemPlan.toPushRemote.length > 0) {
-    await fetch(`${ENV.supabaseUrl}/rest/v1/items`, {
+    const pushItemsRes = await fetch(`${ENV.supabaseUrl}/rest/v1/items`, {
       method: 'POST',
       headers: { ...hdrs, Prefer: 'resolution=merge-duplicates' },
-      body: JSON.stringify(itemPlan.toPushRemote.map((i) => toRemoteItem(i, session.userId)))
+      body: JSON.stringify(itemPlan.toPushRemote.map((i) => toRemoteItem(i, activeSession.userId)))
     });
+    if (!pushItemsRes.ok) {
+      throw new Error('Failed to sync items to cloud.');
+    }
   }
 
   if (localTombs.length > 0) {
-    await fetch(`${ENV.supabaseUrl}/rest/v1/sync_tombstones`, {
+    const pushTombsRes = await fetch(`${ENV.supabaseUrl}/rest/v1/sync_tombstones`, {
       method: 'POST',
       headers: { ...hdrs, Prefer: 'resolution=merge-duplicates' },
       body: JSON.stringify(
         localTombs.map((t) => ({
           id: t.id,
-          user_id: session.userId,
+          user_id: activeSession.userId,
           table_name: t.table,
           deleted_at: t.deletedAt,
           updated_at: t.updatedAt
         }))
       )
     });
+    if (!pushTombsRes.ok) {
+      throw new Error('Failed to sync deletions to cloud.');
+    }
   }
+
+  await flushDeletedBlobs(activeSession);
 
   try {
     localStorage.setItem(LAST_SYNC_KEY, new Date().toISOString());
@@ -420,15 +656,75 @@ export async function syncWithCloud(
   }
 
   return {
-    pulled: itemPlan.toPutLocal.length + colPlan.toPutLocal.length,
+    pulled: itemPlan.toPutLocal.length + colPlan.toPutLocal.length + downloadedBlobs,
     pushed: itemPlan.toPushRemote.length + colPlan.toPushRemote.length
   };
 }
 
+export async function syncWithCloud(
+  session: CloudSession,
+  database: ZipperDatabase = db
+): Promise<{ pulled: number; pushed: number }> {
+  if (inFlightSync) {
+    return inFlightSync;
+  }
+  const job = runSyncWithCloud(session, database).finally(() => {
+    inFlightSync = null;
+  });
+  inFlightSync = job;
+  return job;
+}
+
+export async function syncIfAuthenticated(options?: {
+  minIntervalMs?: number;
+  onPulled?: () => void | Promise<void>;
+}): Promise<{ pulled: number; pushed: number } | null> {
+  if (!ENV.supabaseUrl || !ENV.supabaseAnonKey) return null;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return null;
+  const session = getStoredCloudSession();
+  if (!session) return null;
+
+  const minInterval = options?.minIntervalMs ?? 0;
+  if (minInterval > 0 && Date.now() - lastAutoPullTimestamp < minInterval) {
+    return null;
+  }
+
+  lastAutoPullTimestamp = Date.now();
+  const result = await syncWithCloud(session, db);
+  if (result.pulled > 0 && options?.onPulled) {
+    await options.onPulled();
+  }
+  return result;
+}
+
+export function scheduleAutoSync(options?: {
+  delayMs?: number;
+  deletedBlobIds?: string[];
+  onPulled?: () => void | Promise<void>;
+}): void {
+  if (!ENV.supabaseUrl || !ENV.supabaseAnonKey) return;
+  if (options?.deletedBlobIds?.length) {
+    enqueueDeletedBlobIds(options.deletedBlobIds);
+  }
+  if (!getStoredCloudSession()) return;
+
+  if (autoSyncTimer) {
+    clearTimeout(autoSyncTimer);
+  }
+  autoSyncTimer = setTimeout(() => {
+    autoSyncTimer = null;
+    void syncIfAuthenticated({ onPulled: options?.onPulled }).catch(() => {
+      // Auto-sync stays quiet on transient offline errors; next online/focus/manual sync retries.
+    });
+  }, options?.delayMs ?? 1500);
+}
+
 export async function deleteCloudData(session: CloudSession): Promise<void> {
-  const hdrs = headers(session.accessToken);
-  const uid = encodeURIComponent(session.userId);
-  await Promise.all([
+  const activeSession = await ensureValidSession(session);
+  const hdrs = headers(activeSession.accessToken);
+  const uid = encodeURIComponent(activeSession.userId);
+
+  const [itemsDel, colsDel, tombsDel] = await Promise.all([
     fetch(`${ENV.supabaseUrl}/rest/v1/items?user_id=eq.${uid}`, {
       method: 'DELETE',
       headers: hdrs
@@ -442,5 +738,38 @@ export async function deleteCloudData(session: CloudSession): Promise<void> {
       headers: hdrs
     })
   ]);
-  await signOutCloud(session);
+
+  if (!itemsDel.ok || !colsDel.ok || !tombsDel.ok) {
+    throw new Error('Failed to delete cloud database records.');
+  }
+
+  const listRes = await fetch(`${ENV.supabaseUrl}/storage/v1/object/list/${STORAGE_BUCKET}`, {
+    method: 'POST',
+    headers: hdrs,
+    body: JSON.stringify({ prefix: `${activeSession.userId}/`, limit: 1000, offset: 0 })
+  }).catch(() => null);
+
+  if (listRes?.ok) {
+    const entries = (await listRes.json()) as Array<{ name?: string }>;
+    const prefixes = entries
+      .map((e) => (e.name ? `${activeSession.userId}/${e.name}` : ''))
+      .filter(Boolean);
+    if (prefixes.length > 0) {
+      await fetch(`${ENV.supabaseUrl}/storage/v1/object/${STORAGE_BUCKET}`, {
+        method: 'DELETE',
+        headers: hdrs,
+        body: JSON.stringify({ prefixes })
+      }).catch(() => {});
+    }
+  }
+
+  try {
+    localStorage.removeItem(LAST_SYNC_KEY);
+    localStorage.removeItem(`${UPLOADED_BLOBS_PREFIX}${activeSession.userId}`);
+    localStorage.removeItem(`${DELETED_BLOBS_PREFIX}${activeSession.userId}`);
+  } catch {
+    // Ignore storage restriction.
+  }
+
+  await signOutCloud(activeSession);
 }

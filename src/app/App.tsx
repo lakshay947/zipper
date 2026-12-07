@@ -12,6 +12,7 @@ import {
   listCollections,
   listPendingShares,
   purgeExpiredTrash,
+  setLibraryChangeListener,
   updateSavedItem,
   updateSettings
 } from '../db/repository';
@@ -363,6 +364,59 @@ export function App() {
     refreshLibrary,
     snapshot.settings.autoDetectClipboard
   ]);
+
+  useEffect(() => {
+    if (!(import.meta.env.VITE_SUPABASE_URL && import.meta.env.VITE_SUPABASE_ANON_KEY)) {
+      return;
+    }
+    let cancelled = false;
+    const runSyncPull = (minIntervalMs = 0) => {
+      void import('../services/syncClient')
+        .then((m) =>
+          m.syncIfAuthenticated({
+            minIntervalMs,
+            onPulled: refreshLibrary
+          })
+        )
+        .catch(() => {});
+    };
+
+    runSyncPull(0);
+    setLibraryChangeListener((evt) => {
+      if (cancelled) return;
+      void import('../services/syncClient')
+        .then((m) => {
+          m.scheduleAutoSync({
+            deletedBlobIds: evt?.deletedBlobIds,
+            onPulled: refreshLibrary
+          });
+        })
+        .catch(() => {});
+    });
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        runSyncPull(15_000);
+      }
+    };
+    const onFocusSync = () => {
+      runSyncPull(15_000);
+    };
+    const onOnlineSync = () => {
+      runSyncPull(0);
+    };
+
+    window.addEventListener('focus', onFocusSync);
+    window.addEventListener('online', onOnlineSync);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      setLibraryChangeListener(null);
+      window.removeEventListener('focus', onFocusSync);
+      window.removeEventListener('online', onOnlineSync);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [refreshLibrary]);
 
   const handleSplashDone = useCallback(() => {
     setShowSplash(false);

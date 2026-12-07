@@ -23,6 +23,24 @@ import {
 const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
+export interface LibraryChangeEvent {
+  deletedBlobIds?: string[];
+}
+
+type LibraryChangeListener = (event?: LibraryChangeEvent) => void;
+
+let libraryChangeListener: LibraryChangeListener | null = null;
+
+export function setLibraryChangeListener(listener: LibraryChangeListener | null): void {
+  libraryChangeListener = listener;
+}
+
+function notifyLibraryChanged(database: ZipperDatabase, event?: LibraryChangeEvent): void {
+  if (database === db) {
+    libraryChangeListener?.(event);
+  }
+}
+
 export class StorageQuotaError extends Error {
   constructor(message = 'Device storage quota exceeded. Free up space or delete old items.') {
     super(message);
@@ -156,6 +174,7 @@ export async function createSavedItem(
         });
       }
     });
+    notifyLibraryChanged(database);
     return item;
   } catch (err) {
     if (isQuotaError(err)) throw new StorageQuotaError();
@@ -184,6 +203,7 @@ export async function updateSavedItem(
 ): Promise<SavedItem | null> {
   const now = new Date().toISOString();
   await database.items.update(id, { ...patch, updatedAt: now });
+  notifyLibraryChanged(database);
   return (await database.items.get(id)) ?? null;
 }
 
@@ -213,6 +233,9 @@ export async function deleteItemPermanently(
       await database.items.delete(id);
     }
   );
+  notifyLibraryChanged(database, {
+    deletedBlobIds: existing?.sharedFiles.map((f) => f.blobId)
+  });
 }
 
 export async function storePendingShare(
@@ -400,6 +423,7 @@ export async function createCollection(
     deletedAt: null
   };
   await database.collections.put(collection);
+  notifyLibraryChanged(database);
   return collection;
 }
 
@@ -414,6 +438,7 @@ export async function updateCollection(
     nextPatch.name = sanitizeInlineText(nextPatch.name, 80) || 'Untitled Collection';
   }
   await database.collections.update(id, nextPatch);
+  notifyLibraryChanged(database);
 }
 
 export async function deleteCollectionWithPolicy(
@@ -454,6 +479,7 @@ export async function deleteCollectionWithPolicy(
       });
     }
   );
+  notifyLibraryChanged(database);
 }
 
 export async function bulkUpdateItems(
@@ -467,6 +493,7 @@ export async function bulkUpdateItems(
       await database.items.update(id, { ...patch, updatedAt: now });
     }
   });
+  notifyLibraryChanged(database);
 }
 
 export async function emptyTrashPermanently(database: ZipperDatabase = db): Promise<void> {

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   deleteCloudData,
   getLastSyncTimestamp,
@@ -23,20 +23,45 @@ export function CloudSyncSection({ onSynced, onNotify }: CloudSyncSectionProps) 
   const [lastSync, setLastSync] = useState<string | null>(() => getLastSyncTimestamp());
   const [confirmDeleteCloud, setConfirmDeleteCloud] = useState(false);
 
+  useEffect(() => {
+    const syncState = () => {
+      setSession(getStoredCloudSession());
+      setLastSync(getLastSyncTimestamp());
+    };
+    window.addEventListener('focus', syncState);
+    return () => {
+      window.removeEventListener('focus', syncState);
+    };
+  }, []);
+
+  const runInitialSync = async (activeSession: CloudSession, verb: string) => {
+    try {
+      const res = await syncWithCloud(activeSession);
+      setSession(getStoredCloudSession() ?? activeSession);
+      setLastSync(getLastSyncTimestamp());
+      await onSynced();
+      onNotify(
+        `${verb} (${String(res.pulled)} pulled, ${String(res.pushed)} pushed).`
+      );
+    } catch {
+      onNotify(`${verb}. Tap Sync Now when online to finish syncing.`);
+    }
+  };
+
   const handleAuth = async (mode: 'signin' | 'signup') => {
     setBusy(true);
     try {
       if (mode === 'signin') {
         const next = await signInWithPassword(email.trim(), password);
         setSession(next);
-        onNotify(`Signed in as ${next.email}`);
+        await runInitialSync(next, `Signed in as ${next.email}`);
       } else {
         const res = await signUpWithPassword(email.trim(), password);
         if (res.confirmationRequired) {
           onNotify('Check your email to confirm your account, then sign in.');
         } else if (res.session) {
           setSession(res.session);
-          onNotify(`Account created: ${res.session.email}`);
+          await runInitialSync(res.session, `Account created: ${res.session.email}`);
         }
       }
     } catch (err) {
@@ -49,6 +74,9 @@ export function CloudSyncSection({ onSynced, onNotify }: CloudSyncSectionProps) 
   return (
     <div className="surface-card form-stack">
       <h2 style={{ margin: 0, fontSize: '16px' }}>Account &amp; Cloud Sync (Optional)</h2>
+      <p className="item-submeta" style={{ margin: 0 }}>
+        Signed-in devices auto-sync links, notes, collections, and uploaded files (up to 25 MB).
+      </p>
       {session ? (
         <>
           <div className="item-submeta">
@@ -64,6 +92,7 @@ export function CloudSyncSection({ onSynced, onNotify }: CloudSyncSectionProps) 
                 setBusy(true);
                 void syncWithCloud(session)
                   .then(async (res) => {
+                    setSession(getStoredCloudSession() ?? session);
                     setLastSync(getLastSyncTimestamp());
                     await onSynced();
                     onNotify(
@@ -71,6 +100,7 @@ export function CloudSyncSection({ onSynced, onNotify }: CloudSyncSectionProps) 
                     );
                   })
                   .catch((err: unknown) => {
+                    setSession(getStoredCloudSession());
                     onNotify(err instanceof Error ? err.message : 'Sync failed.');
                   })
                   .finally(() => {
@@ -121,10 +151,19 @@ export function CloudSyncSection({ onSynced, onNotify }: CloudSyncSectionProps) 
                   className="btn btn--danger-final"
                   onClick={() => {
                     setConfirmDeleteCloud(false);
-                    void deleteCloudData(session).then(() => {
-                      setSession(null);
-                      onNotify('Cloud data deleted and signed out.');
-                    });
+                    setBusy(true);
+                    void deleteCloudData(session)
+                      .then(() => {
+                        setSession(null);
+                        setLastSync(null);
+                        onNotify('Cloud data deleted and signed out.');
+                      })
+                      .catch((err: unknown) => {
+                        onNotify(err instanceof Error ? err.message : 'Failed to delete cloud data.');
+                      })
+                      .finally(() => {
+                        setBusy(false);
+                      });
                   }}
                 >
                   Confirm Delete
