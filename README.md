@@ -27,7 +27,7 @@ ZIPPER is an offline-first, strictly monochrome Progressive Web App for saving l
 ## Folder Structure
 
 - `assets/` — Source ZIPPER logo (`logo-source.png`)
-- `api/` — Serverless `/api/metadata` entry point
+- `api/` — Serverless `/api/metadata` and `/api/keepalive` (daily Vercel Cron) entry points
 - `public/` — Web App Manifest (`manifest.webmanifest`), `offline.html`, generated PWA/iOS icons and splash images, `theme-init.js`
 - `scripts/` — `generate-icons.py` (Pillow icon pipeline) and `check-budgets.mjs` (gzipped bundle & hygiene gate)
 - `src/app/` — App shell, History API router, theme manager, PWA SW bridge, error boundary
@@ -35,7 +35,7 @@ ZIPPER is an offline-first, strictly monochrome Progressive Web App for saving l
 - `src/db/` — Dexie schema, migrations, and IndexedDB repository
 - `src/lib/` — URL extraction/normalization/duplicate matching, local-timezone day grouping, file validation, export/import, Shortcut/bookmarklet helpers
 - `src/services/` — Background metadata queue, MiniSearch index, clipboard helper, optional PIN/WebAuthn lock, optional Supabase sync
-- `src/server/` — SSRF-safe metadata handler shared by `api/metadata.ts` and Vite middleware
+- `src/server/` — SSRF-safe metadata handler & Supabase keep-alive handler shared by `api/*` and Vite middleware
 - `src/components/` — Monochrome inline SVG icons (`<= 30`), `Watermark`, cards, save flow, search overlay, calendar picker, modals
 - `src/pages/` — Route views (`HomePage`, `AllSavedPage`, `PlatformPage`, `CollectionsPage`, `SavePage`, `StatusListPage`, `SettingsPage`, `PrivacyPage`)
 - `supabase/` — Optional PostgreSQL schema and RLS policies (`schema.sql`)
@@ -46,7 +46,9 @@ ZIPPER is an offline-first, strictly monochrome Progressive Web App for saving l
 Copy `.env.example` to `.env` as needed:
 
 - `VITE_SUPABASE_URL` — Optional Supabase project URL (leave blank for local-only mode)
-- `VITE_SUPABASE_ANON_KEY` — Optional Supabase anon key
+- `VITE_SUPABASE_ANON_KEY` — Optional Supabase publishable/anon key
+- `CRON_SECRET` — Optional Bearer secret for `/api/keepalive` (Vercel Cron passes it automatically when set)
+- `SUPABASE_SECRET_KEY` — Optional server-only Supabase secret key for `/api/keepalive` (falls back to `VITE_SUPABASE_ANON_KEY` cleanly)
 - `VITE_ENABLE_EXTRA_PLATFORMS` — Set `true` to enable optional extra platform badges (TikTok, Threads, Telegram, Spotify, GitHub, Medium, Substack, Google Maps)
 - `METADATA_RATE_LIMIT_MAX` — Requests per IP per window (default `30`)
 - `METADATA_RATE_LIMIT_WINDOW_MS` — Rate-limit window in ms (default `60000`)
@@ -72,9 +74,9 @@ npm run preview      # Preview production PWA + /api/metadata locally
 1. Deploy to a host supporting static SPA assets + Node/Edge serverless functions (e.g. **Vercel**, using the included `vercel.json` routing & security header config):
    - Build command: `npm run build`
    - Output directory: `dist`
-   - Serverless route: `/api/metadata` automatically resolves to `api/metadata.ts`
+   - Serverless routes: `/api/metadata` resolves to `api/metadata.ts` and `/api/keepalive` resolves to `api/keepalive.ts` (scheduled daily at `03:00 UTC` via `vercel.json` `crons` to upsert `{ id: 1, payload: null }` into `public.keepalive`).
    - Ensure HTTPS is enabled (required for Service Worker registration and Android Web Share Target); `vercel.json` already routes deep links (`/save`, `/all`, etc.) to `/index.html` while keeping `/api/*`, `/sw.js`, and `/manifest.webmanifest` direct and uncached.
-2. Optional Cloud Sync: create a Supabase project, run `supabase/schema.sql` in the SQL Editor, and set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` before building.
+2. Optional Cloud Sync: create a Supabase project, run `supabase/schema.sql` in the SQL Editor, set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` in Vercel Environment Variables before building, and set your Vercel production URL as **Site URL** under Supabase **Authentication → URL Configuration**.
 
 ## iOS PWA Capabilities & Limitations (Researched Before Building)
 

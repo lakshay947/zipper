@@ -149,3 +149,36 @@ create policy "Zipper files delete own"
     bucket_id = 'zipper-files'
     and (storage.foldername(name))[1] = (select auth.uid()::text)
   );
+
+-- Single-row NULL heartbeat table updated daily by Vercel Cron (/api/keepalive)
+create table if not exists public.keepalive (
+  id integer primary key check (id = 1),
+  payload text check (payload is null),
+  pinged_at timestamptz not null default now()
+);
+
+alter table public.keepalive enable row level security;
+
+grant select, insert, update on table public.keepalive to anon, authenticated;
+
+drop policy if exists "Keepalive single null row select" on public.keepalive;
+create policy "Keepalive single null row select"
+  on public.keepalive
+  for select
+  to anon, authenticated
+  using (id = 1 and payload is null);
+
+drop policy if exists "Keepalive single null row insert" on public.keepalive;
+create policy "Keepalive single null row insert"
+  on public.keepalive
+  for insert
+  to anon, authenticated
+  with check (id = 1 and payload is null);
+
+drop policy if exists "Keepalive single null row update" on public.keepalive;
+create policy "Keepalive single null row update"
+  on public.keepalive
+  for update
+  to anon, authenticated
+  using (id = 1 and payload is null)
+  with check (id = 1 and payload is null);

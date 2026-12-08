@@ -4,6 +4,7 @@ import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import { visualizer } from 'rollup-plugin-visualizer';
 import { handleNodeMetadataRequest } from './src/server/metadataHandler';
+import { handleNodeKeepaliveRequest } from './src/server/keepaliveHandler';
 
 function metadataMiddlewarePlugin(): Plugin {
   const attach = (
@@ -16,6 +17,9 @@ function metadataMiddlewarePlugin(): Plugin {
   ) => {
     middlewares.use('/api/metadata', (req, res) => {
       void handleNodeMetadataRequest(req, res);
+    });
+    middlewares.use('/api/keepalive', (req, res) => {
+      void handleNodeKeepaliveRequest(req, res);
     });
   };
 
