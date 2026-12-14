@@ -104,9 +104,17 @@ interface AuthResponsePayload {
   access_token?: string;
   refresh_token?: string;
   expires_in?: number;
-  user?: { id?: string; email?: string };
+  identities?: unknown[];
+  user?: { id?: string; email?: string; identities?: unknown[] };
   error_description?: string;
   msg?: string;
+  message?: string;
+  error?: string;
+  error_code?: string;
+}
+
+function extractAuthError(data: AuthResponsePayload, fallback: string): string {
+  return data.error_description || data.msg || data.message || data.error || fallback;
 }
 
 function buildSessionFromPayload(
@@ -137,7 +145,7 @@ export async function signInWithPassword(
   const data = (await res.json()) as AuthResponsePayload;
   const session = buildSessionFromPayload(data, email);
   if (!res.ok || !session) {
-    throw new Error(data.error_description || data.msg || 'Sign in failed.');
+    throw new Error(extractAuthError(data, 'Sign in failed.'));
   }
   storeSession(session);
   return session;
@@ -146,7 +154,11 @@ export async function signInWithPassword(
 export async function signUpWithPassword(
   email: string,
   password: string
-): Promise<{ session: CloudSession | null; confirmationRequired: boolean }> {
+): Promise<{
+  session: CloudSession | null;
+  confirmationRequired: boolean;
+  alreadyExists?: boolean;
+}> {
   const res = await fetch(`${ENV.supabaseUrl}/auth/v1/signup`, {
     method: 'POST',
     headers: headers(),
@@ -154,14 +166,30 @@ export async function signUpWithPassword(
   });
   const data = (await res.json()) as AuthResponsePayload;
   if (!res.ok) {
-    throw new Error(data.error_description || data.msg || 'Sign up failed.');
+    throw new Error(extractAuthError(data, 'Sign up failed.'));
   }
   const session = buildSessionFromPayload(data, email);
   if (!session) {
+    const identities = data.user?.identities ?? data.identities;
+    if (Array.isArray(identities) && identities.length === 0) {
+      return { session: null, confirmationRequired: false, alreadyExists: true };
+    }
     return { session: null, confirmationRequired: true };
   }
   storeSession(session);
   return { session, confirmationRequired: false };
+}
+
+export async function resendSignupConfirmation(email: string): Promise<void> {
+  const res = await fetch(`${ENV.supabaseUrl}/auth/v1/resend`, {
+    method: 'POST',
+    headers: headers(),
+    body: JSON.stringify({ type: 'signup', email })
+  });
+  const data = (await res.json().catch(() => ({}))) as AuthResponsePayload;
+  if (!res.ok) {
+    throw new Error(extractAuthError(data, 'Could not resend confirmation email.'));
+  }
 }
 
 export async function refreshCloudSession(session: CloudSession): Promise<CloudSession> {

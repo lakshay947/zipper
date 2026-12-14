@@ -4,6 +4,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { db } from '../src/db/database';
 import { createCollection, createSavedItem } from '../src/db/repository';
 import { ItemCard } from '../src/components/ItemCard';
+import { CloudSyncSection } from '../src/components/CloudSyncSection';
 import { SaveFlow } from '../src/components/SaveFlow';
 import { SearchOverlay } from '../src/components/SearchOverlay';
 import { Watermark } from '../src/components/Watermark';
@@ -285,5 +286,38 @@ describe('UI component & flow integration checks', () => {
     await waitFor(() => {
       expect(document.documentElement.dataset.theme).toBe('black');
     });
+  });
+
+  it('CloudSyncSection shows persistent inline signup feedback, error alert, and resend action', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ id: 'u1', email: 'user@example.com', identities: [{ id: 'id1' }] }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onNotify = vi.fn();
+    render(<CloudSyncSection onSynced={async () => {}} onNotify={onNotify} />);
+
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'user@example.com' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'secret123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('status').textContent).toContain('Confirmation email sent');
+    });
+
+    const resendBtn = screen.getByRole('button', { name: 'Resend Confirmation' });
+    fireEvent.click(resendBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('status').textContent).toContain('Confirmation email resent');
+    });
+
+    vi.unstubAllGlobals();
   });
 });

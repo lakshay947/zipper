@@ -68,8 +68,11 @@ export function AppLockSettings({ onNotify }: { onNotify: (msg: string) => void 
           }}
         >
           <input
+            id="app-lock-pin"
+            name="pin"
             type="password"
             inputMode="numeric"
+            autoComplete="new-password"
             minLength={4}
             maxLength={12}
             className="input"
