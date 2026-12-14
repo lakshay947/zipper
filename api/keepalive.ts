@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { handleNodeKeepaliveRequest } from '../src/server/keepaliveHandler';
+import { handleNodeKeepaliveRequest } from '../src/server/keepaliveHandler.js';
 
 export default async function handler(
   req: IncomingMessage,

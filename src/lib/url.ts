@@ -1,6 +1,6 @@
-import { PLATFORM_REGISTRY } from '../config/platforms';
-import type { PlatformId, PlatformRule } from '../config/platforms';
-import { sanitizeMultilineText } from './sanitize';
+import { PLATFORM_REGISTRY } from '../config/platforms.js';
+import type { PlatformId, PlatformRule } from '../config/platforms.js';
+import { sanitizeMultilineText } from './sanitize.js';
 
 export type ContentType =
   | 'video'

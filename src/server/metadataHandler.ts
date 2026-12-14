@@ -1,9 +1,9 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { MetadataResult } from '../lib/metadataTypes';
-import { sanitizeInlineText, stripHtmlTags } from '../lib/sanitize';
-import { extractYouTubeVideoId, validateHttpUrl } from '../lib/url';
+import type { MetadataResult } from '../lib/metadataTypes.js';
+import { sanitizeInlineText, stripHtmlTags } from '../lib/sanitize.js';
+import { extractYouTubeVideoId, validateHttpUrl } from '../lib/url.js';
 
 export type { MetadataResult };
 

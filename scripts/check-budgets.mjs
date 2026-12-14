@@ -176,7 +176,7 @@ for (const file of allCodeFiles) {
   for (const m of content.matchAll(/(?:from|import)\s*\(?\s*['"]([^'"]+)['"]/g)) {
     const spec = m[1];
     if (!spec.startsWith('.')) continue;
-    const base = path.resolve(path.dirname(file), spec);
+    const base = path.resolve(path.dirname(file), spec.replace(/\.js$/, ''));
     for (const candidate of [base, `${base}.ts`, `${base}.tsx`, path.join(base, 'index.ts')]) {
       if (fs.existsSync(candidate)) {
         importTargets.add(path.normalize(candidate));
